@@ -2,6 +2,7 @@ import Maid from "@rbxts/maid";
 import { CollectionService, Lighting, Players, RunService, Workspace } from "@rbxts/services";
 
 import type { PortalConfig, PortalGroupConfig } from "../types";
+import { PairingRegistry } from "./pairing";
 import { Portal } from "./Portal";
 
 let groupCounter = 0;
@@ -9,6 +10,12 @@ let groupCounter = 0;
 interface GroupStats {
 	portals: number;
 	bound: boolean;
+	/**
+	 * Auto-discovered parts that are eligible (tagged, in Workspace, pair key set)
+	 * but have no partner on this client yet, e.g. because the partner has not
+	 * streamed in. Stays above 0 when a pair can never form.
+	 */
+	waitingParts: number;
 }
 
 /**
@@ -22,6 +29,13 @@ interface GroupStats {
  *   both halves of a pair
  * - Optionally set an integer attribute (default `PortalFace`) to a
  *   `NormalId` enum value to override the surface face
+ *
+ * Discovery is live and order-independent, so it works with
+ * `Workspace.StreamingEnabled`: a part that arrives before its partner waits;
+ * a part tagged outside Workspace, or whose pair attribute arrives later, is
+ * picked up when it moves in / the attribute is set; when one half of a pair
+ * streams out the portal is torn down and the other half waits again, and the
+ * portal re-forms when the missing half streams back in.
  */
 export class PortalGroup {
 	private maid = new Maid();
@@ -32,8 +46,15 @@ export class PortalGroup {
 	private world?: Instance;
 	private characters = new Set<Model>();
 	private autoDiscoveryActive = false;
-	private discoveredByPart = new Map<BasePart, Portal>();
-	private discoveredByPairKey = new Map<string, BasePart>();
+	/** Tagged parts we watch (AncestryChanged / AttributeChanged / Destroying). */
+	private trackedParts = new Map<BasePart, Maid>();
+	private pairing = new PairingRegistry<BasePart, Portal>({
+		create: (a, b) => this.createDiscoveredPortal(a, b),
+		destroy: (portal) => {
+			this.portals.delete(portal);
+			portal.destroy();
+		},
+	});
 	private readonly bindingId: number;
 
 	constructor(config: PortalGroupConfig = {}) {
@@ -159,20 +180,22 @@ export class PortalGroup {
 		if (this.autoDiscoveryActive) return;
 		this.autoDiscoveryActive = true;
 
-		for (const inst of CollectionService.GetTagged(this.config.autoDiscoverTag)) {
-			if (inst.IsA("BasePart")) this.tryRegister(inst);
+		const tag = this.config.autoDiscoverTag;
+		// Connect before the initial sweep so nothing tagged in between is missed
+		// (tracking is idempotent, so a part seen by both is handled once).
+		this.maid.GiveTask(
+			CollectionService.GetInstanceAddedSignal(tag).Connect((inst) => {
+				if (inst.IsA("BasePart")) this.trackPart(inst);
+			}),
+		);
+		this.maid.GiveTask(
+			CollectionService.GetInstanceRemovedSignal(tag).Connect((inst) => {
+				if (inst.IsA("BasePart")) this.untrackPart(inst);
+			}),
+		);
+		for (const inst of CollectionService.GetTagged(tag)) {
+			if (inst.IsA("BasePart")) this.trackPart(inst);
 		}
-
-		this.maid.GiveTask(
-			CollectionService.GetInstanceAddedSignal(this.config.autoDiscoverTag).Connect((inst) => {
-				if (inst.IsA("BasePart")) this.tryRegister(inst);
-			}),
-		);
-		this.maid.GiveTask(
-			CollectionService.GetInstanceRemovedSignal(this.config.autoDiscoverTag).Connect((inst) => {
-				if (inst.IsA("BasePart")) this.tryUnregister(inst);
-			}),
-		);
 	}
 
 	/**
@@ -242,67 +265,99 @@ export class PortalGroup {
 	}
 
 	getStats(): GroupStats {
-		return { portals: this.portals.size(), bound: this.bound };
+		return { portals: this.portals.size(), bound: this.bound, waitingParts: this.pairing.getWaitingCount() };
 	}
 
 	destroy(): void {
 		this.unbind();
+		this.autoDiscoveryActive = false;
+		for (const [, partMaid] of this.trackedParts) partMaid.DoCleaning();
+		this.trackedParts.clear();
+		this.pairing.clear();
 		for (const portal of this.portals) portal.destroy();
 		this.portals.clear();
-		this.discoveredByPart.clear();
-		this.discoveredByPairKey.clear();
 		this.maid.DoCleaning();
 	}
 
-	private tryRegister(part: BasePart): void {
-		if (this.discoveredByPart.has(part)) return;
-		// Roblox's Clone() copies CollectionService tags. When setWorld clones a world
-		// containing tagged portal parts into a ViewportFrame, the clones still bear the
-		// tag and would re-fire GetInstanceAddedSignal, recursively creating new portals
-		// that clone the world again — an exponential cascade. Restrict discovery to real
-		// workspace descendants so viewport clones are ignored.
-		if (!part.IsDescendantOf(Workspace)) return;
-		const pairKey = part.GetAttribute(this.config.pairAttribute);
-		if (typeIs(pairKey, "string") === false) return;
-		const key = pairKey as string;
-
-		const partner = this.discoveredByPairKey.get(key);
-		if (!partner) {
-			this.discoveredByPairKey.set(key, part);
+	/**
+	 * Start watching a tagged part. Its eligibility is re-evaluated whenever it
+	 * moves (AncestryChanged: parented into Workspace late, moved out, streamed
+	 * out) or its pair attribute changes (set after the tag, edited at runtime).
+	 */
+	private trackPart(part: BasePart): void {
+		if (this.trackedParts.has(part)) {
+			this.evaluatePart(part);
 			return;
 		}
-		if (partner === part) return;
+		// Roblox's Clone() copies CollectionService tags. A clone of a portal part
+		// inside a ViewportFrame (e.g. a consumer's own world clone) must never
+		// become a portal, or each new portal's world clone would spawn more
+		// portals. cloneInto strips tags already; this guards other clones.
+		if (part.FindFirstAncestorWhichIsA("ViewportFrame")) return;
 
-		this.discoveredByPairKey.delete(key);
+		const partMaid = new Maid();
+		this.trackedParts.set(part, partMaid);
+		partMaid.GiveTask(part.AncestryChanged.Connect(() => this.evaluatePart(part)));
+		partMaid.GiveTask(
+			part.GetAttributeChangedSignal(this.config.pairAttribute).Connect(() => this.evaluatePart(part)),
+		);
+		partMaid.GiveTask(
+			part.GetAttributeChangedSignal(this.config.faceAttribute).Connect(() => this.pairing.refresh(part)),
+		);
+		partMaid.GiveTask(part.Destroying.Connect(() => this.untrackPart(part)));
+		this.evaluatePart(part);
+	}
 
+	private untrackPart(part: BasePart): void {
+		const partMaid = this.trackedParts.get(part);
+		if (partMaid) {
+			this.trackedParts.delete(part);
+			partMaid.DoCleaning();
+		}
+		this.pairing.remove(part);
+	}
+
+	/** Report the part's current pair key (or ineligibility) to the registry. */
+	private evaluatePart(part: BasePart): void {
+		if (!this.trackedParts.has(part)) return;
+		this.pairing.set(part, this.pairKeyFor(part));
+	}
+
+	private pairKeyFor(part: BasePart): string | undefined {
+		if (!CollectionService.HasTag(part, this.config.autoDiscoverTag)) return undefined;
+		// Only real Workspace parts can be portals. Parts parented elsewhere
+		// (ReplicatedStorage, nil after streaming out) are re-checked on
+		// AncestryChanged.
+		if (!part.IsDescendantOf(Workspace)) return undefined;
+		const raw = part.GetAttribute(this.config.pairAttribute);
+		if (!typeIs(raw, "string") || raw === "") return undefined;
+		return raw;
+	}
+
+	/** PairingRegistry `create` callback: build + register a Portal for two matched parts. */
+	private createDiscoveredPortal(partA: BasePart, partB: BasePart): Portal | undefined {
 		// Merge the group's defaultPortalConfig with per-pair overrides. Per-part
 		// attribute (PortalFace) wins over defaults for surfaceA/B.
 		const config: PortalConfig = {
 			...this.config.defaultPortalConfig,
-			surfaceA: this.faceFor(partner) ?? this.config.defaultPortalConfig.surfaceA,
-			surfaceB: this.faceFor(part) ?? this.config.defaultPortalConfig.surfaceB,
+			surfaceA: this.faceFor(partA) ?? this.config.defaultPortalConfig.surfaceA,
+			surfaceB: this.faceFor(partB) ?? this.config.defaultPortalConfig.surfaceB,
 		};
-		const portal = new Portal(partner, part, config);
-		this.discoveredByPart.set(partner, portal);
-		this.discoveredByPart.set(part, portal);
-		this.addPortal(portal);
-	}
-
-	private tryUnregister(part: BasePart): void {
-		const portal = this.discoveredByPart.get(part);
-		if (!portal) {
-			// part was waiting for its partner — clear the placeholder
-			for (const [key, candidate] of this.discoveredByPairKey) {
-				if (candidate === part) {
-					this.discoveredByPairKey.delete(key);
-					break;
-				}
-			}
-			return;
+		// Portal construction can yield (waits for PlayerGui). The registry discards
+		// the result if either part left or changed key in the meantime.
+		const [ok, result] = pcall(() => new Portal(partA, partB, config));
+		if (!ok) {
+			warn(`PortalGroup: failed to build portal for ${partA.GetFullName()} <-> ${partB.GetFullName()}: ${result}`);
+			return undefined;
 		}
-		this.discoveredByPart.delete(portal.getPartA());
-		this.discoveredByPart.delete(portal.getPartB());
-		this.removePortal(portal, true);
+		const portal = result as Portal;
+		if (!this.autoDiscoveryActive) {
+			// Group was destroyed while the constructor yielded.
+			portal.destroy();
+			return undefined;
+		}
+		this.addPortal(portal);
+		return portal;
 	}
 
 	private faceFor(part: BasePart): Enum.NormalId | undefined {

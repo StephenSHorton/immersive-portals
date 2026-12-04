@@ -166,10 +166,11 @@ export class Portal {
 	 *
 	 * Call once. Subsequent calls replace the world.
 	 *
-	 * The clone is kept in sync with the world's direct children: anything added
-	 * to `world` later will appear in the viewports automatically (DescendantAdded
-	 * inside an already-cloned subtree is NOT tracked — call `setWorld` again to
-	 * pick up deep additions).
+	 * The clone is kept in sync with the world's descendants: anything added
+	 * anywhere under `world` later (including parts that stream in under
+	 * `Workspace.StreamingEnabled`) appears in the viewports, and anything removed
+	 * (or streamed out) disappears. Property changes on already-cloned instances
+	 * (moving parts, recolors) are NOT tracked — call `setWorld` again for those.
 	 */
 	setWorld(world: Instance, extraExclude?: ReadonlySet<Instance>): void {
 		this.clearWorld();
@@ -185,38 +186,45 @@ export class Portal {
 		this.worldLookupA = this.windowA.cloneInto([world], undefined, undefined, undefined, excludeFromA);
 		this.worldLookupB = this.windowB.cloneInto([world], undefined, undefined, undefined, excludeFromB);
 
-		// Watch the top-level world children. ChildAdded/Removed fires when the
-		// user adds scenery after init, which used to require a manual re-snapshot.
 		const worldMaid = new Maid();
 		this.worldMaid = worldMaid;
 		worldMaid.GiveTask(
-			world.ChildAdded.Connect((inst) => this.onWorldChildAdded(inst, excludeFromA, excludeFromB)),
+			world.DescendantAdded.Connect((inst) => this.onWorldDescendantAdded(inst, excludeFromA, excludeFromB)),
 		);
-		worldMaid.GiveTask(
-			world.ChildRemoved.Connect((inst) => this.onWorldChildRemoved(inst)),
-		);
+		worldMaid.GiveTask(world.DescendantRemoving.Connect((inst) => this.onWorldDescendantRemoving(inst)));
 	}
 
-	private onWorldChildAdded(
+	private onWorldDescendantAdded(
 		inst: Instance,
 		excludeFromA: ReadonlySet<Instance>,
 		excludeFromB: ReadonlySet<Instance>,
 	): void {
-		const cloneRootA = this.worldLookupA?.get(this.world!);
-		const cloneRootB = this.worldLookupB?.get(this.world!);
-		if (cloneRootA && this.worldLookupA) {
-			this.windowA.cloneInto([inst], undefined, cloneRootA, this.worldLookupA, excludeFromA);
+		const parent = inst.Parent;
+		if (!parent) return;
+		// Cloning a subtree clones its descendants too, so the DescendantAdded events
+		// that follow for those descendants find them already in the lookup. A parent
+		// with no clone was skipped or excluded, so its new children are skipped too.
+		const lookupA = this.worldLookupA;
+		const parentA = lookupA?.get(parent);
+		if (lookupA && parentA && !lookupA.has(inst)) {
+			this.windowA.cloneInto([inst], undefined, parentA, lookupA, excludeFromA);
 		}
-		if (cloneRootB && this.worldLookupB) {
-			this.windowB.cloneInto([inst], undefined, cloneRootB, this.worldLookupB, excludeFromB);
+		const lookupB = this.worldLookupB;
+		const parentB = lookupB?.get(parent);
+		if (lookupB && parentB && !lookupB.has(inst)) {
+			this.windowB.cloneInto([inst], undefined, parentB, lookupB, excludeFromB);
 		}
 	}
 
-	private onWorldChildRemoved(inst: Instance): void {
-		this.worldLookupA?.get(inst)?.Destroy();
-		this.worldLookupA?.delete(inst);
-		this.worldLookupB?.get(inst)?.Destroy();
-		this.worldLookupB?.delete(inst);
+	private onWorldDescendantRemoving(inst: Instance): void {
+		for (const lookup of [this.worldLookupA, this.worldLookupB]) {
+			if (!lookup) continue;
+			const clone = lookup.get(inst);
+			if (!clone) continue;
+			clone.Destroy();
+			lookup.delete(inst);
+			for (const descendant of inst.GetDescendants()) lookup.delete(descendant);
+		}
 	}
 
 	/** Clone a character into both viewports and sync each frame. */

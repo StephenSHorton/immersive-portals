@@ -31,7 +31,7 @@ group.bind();
 
 In Studio: drop two `BasePart`s in `Workspace`, tag both with `ImmersivePortal`, set a matching `PortalPair` string attribute on each. Done — they pair up and render.
 
-Everything visual in the portal viewport comes from `Workspace.World` (any name; whatever you pass to `setWorld`). Put your scenery in that folder, and the library clones it into each portal's `ViewportFrame` — keeping it auto-synced on `ChildAdded`/`ChildRemoved`.
+Everything visual in the portal viewport comes from `Workspace.World` (any name; whatever you pass to `setWorld`). Put your scenery in that folder, and the library clones it into each portal's `ViewportFrame` — keeping it auto-synced as descendants are added and removed.
 
 ## How the World folder gets cloned
 
@@ -142,7 +142,7 @@ The library mounts the visible viewport on each part's Front face by default. Wa
 
 ### `World` can be a Folder or Model
 
-Pass anything; `cloneInto` recurses its children. Top-level `ChildAdded`/`ChildRemoved` are auto-synced. Deep additions (descendants of an already-cloned subtree) are NOT — call `setWorld` again to re-snapshot.
+Pass anything; `cloneInto` recurses its children. Additions and removals anywhere under it (`DescendantAdded`/`DescendantRemoving`) are auto-synced. Property changes on already-cloned instances (a part that moves or recolors) are NOT — call `setWorld` again to re-snapshot.
 
 ### Stateful effects are skipped
 
@@ -151,6 +151,17 @@ Pass anything; `cloneInto` recurses its children. Top-level `ChildAdded`/`ChildR
 ### Remote-player teleport smoothing
 
 Local-player teleport is instant (direct `HumanoidRootPart.CFrame` assignment). Other players' characters interpolate over Roblox's ~100ms character network smoothing — no engine API disables this. Listen for `portal.teleported` and broadcast a server-side snap if you need pixel-perfect remote teleports.
+
+### Instance streaming (`Workspace.StreamingEnabled`)
+
+Auto-discovery is order-independent and keeps watching each tagged part, so pairs form whenever both halves are present on the client:
+
+- A part that arrives before its partner waits; the portal is built when the partner streams in.
+- When either half streams out, its portal is torn down and the other half waits again; the portal re-forms when the missing half streams back in.
+- Parts tagged outside `Workspace`, or whose `PortalPair` attribute is set after the tag, are picked up when they move in / the attribute arrives. Changing `PortalPair` or `PortalFace` at runtime re-pairs.
+- `group.getStats().waitingParts` counts tagged parts still missing a partner on this client.
+
+The library cannot make a far-away partner stream in. If the two halves of a pair are farther apart than your streaming radius, the portal only exists while both are loaded, and the viewport only shows the parts of `World` the client has. To keep a pair always working, put each portal part (with the scenery visible through it) in a `Model` with `ModelStreamingMode = Persistent` (or `PersistentPerPlayer`), set on the server/in Studio. `Atomic` keeps a model whole but still lets it stream out. Streamed-in `World` content is added to the viewports as it arrives.
 
 ## Lighting
 

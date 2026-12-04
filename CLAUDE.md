@@ -17,6 +17,7 @@ Each layer is independently useful. `PortalWindow` works standalone as a "magic 
 bun install        # Install dependencies
 bun run build      # Compile TypeScript to Luau
 bun run watch      # Watch mode
+bun run test       # Pure-logic tests (tests/, bun test)
 ```
 
 Compiled output lands in `out/`. Consumer projects link to this package via a junction to `out/`.
@@ -34,7 +35,8 @@ src/
 │   └── PortalWindow.ts         # Layer 1: render primitive
 ├── portal/
 │   ├── Portal.ts               # Layer 2: paired teleporter
-│   └── PortalGroup.ts          # Layer 3: many-portal coordinator
+│   ├── PortalGroup.ts          # Layer 3: many-portal coordinator
+│   └── pairing.ts              # Pure pair-matching state machine for auto-discovery (bun-tested)
 ├── util/
 │   ├── skybox.ts               # Sky → cube Model factory (pure)
 │   ├── mirror.ts               # CFrame/Vector3 plane-mirror math (pure)
