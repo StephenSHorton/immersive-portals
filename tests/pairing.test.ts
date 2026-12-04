@@ -164,6 +164,42 @@ describe("PairingRegistry", () => {
 		expect(created.length).toBe(2);
 	});
 
+	test("refresh keeps the same partner and order even with a third item waiting", () => {
+		const { registry, live, created } = setup();
+		registry.set("a", "k");
+		registry.set("b", "k");
+		registry.set("c", "k"); // waits
+		registry.refresh("b"); // e.g. PortalFace changed on b
+		expect(created.length).toBe(2);
+		expect(created[0].destroyed).toBe(true);
+		expect(live.size).toBe(1);
+		const [pair] = [...live];
+		expect(pair.a).toBe("a");
+		expect(pair.b).toBe("b");
+		expect(registry.isWaiting("c")).toBe(true);
+		expect(registry.getWaitingCount()).toBe(1);
+		registry.refresh("c"); // waiting: nothing built, no-op
+		expect(created.length).toBe(2);
+	});
+
+	test("refresh while create yields discards the stale pair and rebuilds", () => {
+		let reenter = true;
+		const { registry, live, created } = setup((a, b, reg) => {
+			if (reenter) {
+				reenter = false;
+				reg.refresh(b);
+			}
+			return { a, b, destroyed: false };
+		});
+		registry.set("a", "k");
+		registry.set("b", "k");
+		expect(created.length).toBe(2);
+		expect(created[1].destroyed).toBe(true); // outer (late) result, recorded after the nested one
+		expect(live.size).toBe(1);
+		expect(registry.getPairCount()).toBe(1);
+		expect(registry.getPair("a")).toBe(created[0]);
+	});
+
 	test("failed create leaves both waiting; a later item still pairs", () => {
 		let fail = true;
 		const { registry, live } = setup((a, b) => (fail ? undefined : { a, b, destroyed: false }));
@@ -224,6 +260,61 @@ describe("PairingRegistry", () => {
 		expect(created.every((p) => p.destroyed)).toBe(true);
 		expect(registry.getWaitingCount()).toBe(0);
 		expect(registry.getPairCount()).toBe(0);
+	});
+
+	test("random churn with refresh, failed creates and re-entrant changes keeps the invariant", () => {
+		const items = ["p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+		const keys = [undefined, "x", "y"];
+		const state = new Map<string, string | undefined>();
+		let seed = 987654;
+		const rand = (n: number) => {
+			seed = (seed * 1103515245 + 12345) % 2147483648;
+			return seed % n;
+		};
+		let depth = 0;
+		const step = (reg: PairingRegistry<string, FakePair>) => {
+			const item = items[rand(items.length)];
+			if (rand(4) === 0) {
+				reg.refresh(item);
+			} else {
+				const key = keys[rand(keys.length)];
+				state.set(item, key);
+				reg.set(item, key);
+			}
+		};
+		const { registry, live } = setup((a, b, reg) => {
+			// Models Portal construction yielding: other parts change meanwhile.
+			if (depth < 3 && rand(3) === 0) {
+				depth += 1;
+				step(reg);
+				depth -= 1;
+			}
+			if (rand(10) === 0) return undefined; // construction failed
+			return { a, b, destroyed: false };
+		});
+		for (let i = 0; i < 5000; i++) {
+			step(registry);
+			// Failed creates can leave two same-key items both waiting, so check the
+			// weaker invariant: every eligible item is in exactly one live pair or waiting.
+			let eligible = 0;
+			for (const [item, k] of state) {
+				if (k === undefined) {
+					expect(registry.getPair(item)).toBeUndefined();
+					expect(registry.isWaiting(item)).toBe(false);
+					continue;
+				}
+				eligible += 1;
+				const pair = registry.getPair(item);
+				expect(pair === undefined).toBe(registry.isWaiting(item));
+				if (pair) {
+					expect(live.has(pair)).toBe(true);
+					expect(state.get(pair.a)).toBe(k);
+					expect(state.get(pair.b)).toBe(k);
+				}
+			}
+			expect(live.size).toBe(registry.getPairCount());
+			expect(registry.getPairCount() * 2 + registry.getWaitingCount()).toBe(eligible);
+		}
 	});
 
 	test("random churn keeps the invariant", () => {
