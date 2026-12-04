@@ -52,9 +52,14 @@ export class PortalPartnerPublisher {
 				pcall(() => part.SetAttribute(partnerAttribute, value));
 			},
 			same: (a, b) => {
+				if (a === b) return true;
 				if (a.Position.sub(b.Position).Magnitude > positionTolerance) return false;
-				const [, angle] = a.ToObjectSpace(b).ToAxisAngle();
-				return math.abs(angle) <= angleTolerance;
+				// Rotation angle from the relative rotation's trace, clamped so float
+				// noise around identity cannot produce NaN (which would compare as
+				// "moved" and rewrite the attribute every tick for a static part).
+				const [, , , r00, , , , r11, , , , r22] = a.ToObjectSpace(b).GetComponents();
+				const angle = math.acos(math.clamp((r00 + r11 + r22 - 1) / 2, -1, 1));
+				return angle <= angleTolerance;
 			},
 		});
 
@@ -98,6 +103,11 @@ export class PortalPartnerPublisher {
 		for (const [, partMaid] of this.trackedParts) partMaid.DoCleaning();
 		this.trackedParts.clear();
 		this.publication.clear();
+		this.releaseAllFoci();
+	}
+
+	/** Drop every replication focus this publisher added. */
+	private releaseAllFoci(): void {
 		for (const [player, parts] of this.foci) {
 			for (const part of parts) pcall(() => player.RemoveReplicationFocus(part));
 		}
@@ -181,6 +191,7 @@ export class PortalPartnerPublisher {
 					// feature off rather than retry and warn every tick.
 					warn(`PortalPartnerPublisher: AddReplicationFocus failed, focusRadius disabled: ${err}`);
 					this.config.focusRadius = 0;
+					this.releaseAllFoci();
 					return;
 				}
 			}
