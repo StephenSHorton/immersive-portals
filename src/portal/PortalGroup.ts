@@ -356,7 +356,16 @@ export class PortalGroup {
 			portal.destroy();
 			return undefined;
 		}
-		this.addPortal(portal);
+		// addPortal clones the world and characters into the new viewports. If that
+		// throws, the registry must still get an answer (it would otherwise leave
+		// both parts stuck mid-pairing), so fail the pair cleanly instead.
+		const [added, addError] = pcall(() => this.addPortal(portal));
+		if (!added) {
+			warn(`PortalGroup: failed to set up portal for ${partA.GetFullName()} <-> ${partB.GetFullName()}: ${addError}`);
+			this.portals.delete(portal);
+			portal.destroy();
+			return undefined;
+		}
 		return portal;
 	}
 
