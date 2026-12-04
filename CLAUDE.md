@@ -36,7 +36,10 @@ src/
 ├── portal/
 │   ├── Portal.ts               # Layer 2: paired teleporter
 │   ├── PortalGroup.ts          # Layer 3: many-portal coordinator
-│   └── pairing.ts              # Pure pair-matching state machine for auto-discovery (bun-tested)
+│   ├── pairing.ts              # Pure pair-matching state machine for auto-discovery (bun-tested)
+│   ├── PortalPartnerPublisher.ts # Server: publishPortalPartners() writes PortalPartnerCFrame per part (StreamingEnabled)
+│   ├── partners.ts             # Pure partner publication + replication-focus hysteresis (bun-tested)
+│   └── streamSchedule.ts       # Pure RequestStreamAroundAsync retry/keep-alive scheduler (bun-tested)
 ├── util/
 │   ├── skybox.ts               # Sky → cube Model factory (pure)
 │   ├── mirror.ts               # CFrame/Vector3 plane-mirror math (pure)

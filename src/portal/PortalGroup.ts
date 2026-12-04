@@ -1,9 +1,11 @@
 import Maid from "@rbxts/maid";
 import { CollectionService, Lighting, Players, RunService, Workspace } from "@rbxts/services";
 
-import type { PortalConfig, PortalGroupConfig } from "../types";
+import type { PartnerStreamingConfig, PortalConfig, PortalGroupConfig } from "../types";
 import { PairingRegistry } from "./pairing";
 import { Portal } from "./Portal";
+import { DEFAULT_PARTNER_ATTRIBUTE } from "./PortalPartnerPublisher";
+import { type StreamNeed, StreamRequestScheduler } from "./streamSchedule";
 
 let groupCounter = 0;
 
@@ -16,7 +18,14 @@ interface GroupStats {
 	 * streamed in. Stays above 0 when a pair can never form.
 	 */
 	waitingParts: number;
+	/** Whether partner streaming help is running (client, StreamingEnabled, not turned off). */
+	partnerStreaming: boolean;
+	/** `RequestStreamAroundAsync` calls made for far partners so far. */
+	partnerStreamRequests: number;
 }
+
+/** How often (seconds) PortalGroup re-checks which parts need their partner streamed in. */
+const PARTNER_STREAMING_TICK = 0.25;
 
 /**
  * Layer 3 — orchestrates multiple `Portal`s under a single shared
@@ -36,6 +45,12 @@ interface GroupStats {
  * picked up when it moves in / the attribute is set; when one half of a pair
  * streams out the portal is torn down and the other half waits again, and the
  * portal re-forms when the missing half streams back in.
+ *
+ * With the server helper (`publishPortalPartners()`), each part also carries
+ * its partner's CFrame, and the group asks the server to stream a missing far
+ * half in (`Player:RequestStreamAroundAsync`, retried with backoff while the
+ * part waits, refreshed while the player is near a paired portal). See
+ * `PortalGroupConfig.partnerStreaming`.
  */
 export class PortalGroup {
 	private maid = new Maid();
@@ -56,6 +71,8 @@ export class PortalGroup {
 		},
 	});
 	private readonly bindingId: number;
+	private streamScheduler?: StreamRequestScheduler<BasePart>;
+	private streamRequests = 0;
 
 	constructor(config: PortalGroupConfig = {}) {
 		this.bindingId = ++groupCounter;
@@ -64,6 +81,7 @@ export class PortalGroup {
 			pairAttribute: config.pairAttribute ?? "PortalPair",
 			faceAttribute: config.faceAttribute ?? "PortalFace",
 			defaultPortalConfig: config.defaultPortalConfig ?? {},
+			partnerStreaming: config.partnerStreaming ?? {},
 		};
 	}
 
@@ -196,6 +214,7 @@ export class PortalGroup {
 		for (const inst of CollectionService.GetTagged(tag)) {
 			if (inst.IsA("BasePart")) this.trackPart(inst);
 		}
+		this.startPartnerStreaming();
 	}
 
 	/**
@@ -265,7 +284,13 @@ export class PortalGroup {
 	}
 
 	getStats(): GroupStats {
-		return { portals: this.portals.size(), bound: this.bound, waitingParts: this.pairing.getWaitingCount() };
+		return {
+			portals: this.portals.size(),
+			bound: this.bound,
+			waitingParts: this.pairing.getWaitingCount(),
+			partnerStreaming: this.streamScheduler !== undefined,
+			partnerStreamRequests: this.streamRequests,
+		};
 	}
 
 	destroy(): void {
@@ -273,6 +298,8 @@ export class PortalGroup {
 		this.autoDiscoveryActive = false;
 		for (const [, partMaid] of this.trackedParts) partMaid.DoCleaning();
 		this.trackedParts.clear();
+		this.streamScheduler?.clear();
+		this.streamScheduler = undefined;
 		this.pairing.clear();
 		for (const portal of this.portals) portal.destroy();
 		this.portals.clear();
@@ -314,6 +341,7 @@ export class PortalGroup {
 			this.trackedParts.delete(part);
 			partMaid.DoCleaning();
 		}
+		this.streamScheduler?.forget(part);
 		this.pairing.remove(part);
 	}
 
@@ -332,6 +360,90 @@ export class PortalGroup {
 		const raw = part.GetAttribute(this.config.pairAttribute);
 		if (!typeIs(raw, "string") || raw === "") return undefined;
 		return raw;
+	}
+
+	/**
+	 * Start the partner-streaming loop (client + StreamingEnabled + not turned
+	 * off). Every PARTNER_STREAMING_TICK it classifies each tracked part
+	 * (waiting for a partner whose position is known / paired and near the
+	 * local character / idle) and starts any request the scheduler says is due.
+	 * Requests yield, so each runs in its own thread; the scheduler keeps at
+	 * most one in flight per part and spaces them out with backoff.
+	 */
+	private startPartnerStreaming(): void {
+		if (this.streamScheduler) return;
+		const option = this.config.partnerStreaming;
+		if (option === false) return;
+		if (!RunService.IsClient() || !Workspace.StreamingEnabled) return;
+		const localPlayer = Players.LocalPlayer;
+		if (!localPlayer) return;
+
+		const settings: Required<PartnerStreamingConfig> = {
+			partnerAttribute: option.partnerAttribute ?? DEFAULT_PARTNER_ATTRIBUTE,
+			requestTimeout: option.requestTimeout ?? 10,
+			retryMinDelay: option.retryMinDelay ?? 2,
+			retryMaxDelay: option.retryMaxDelay ?? 30,
+			keepAliveRadius: option.keepAliveRadius ?? 64,
+			keepAliveInterval: option.keepAliveInterval ?? 10,
+		};
+		const scheduler = new StreamRequestScheduler<BasePart>({
+			minDelay: settings.retryMinDelay,
+			maxDelay: settings.retryMaxDelay,
+			keepInterval: settings.keepAliveInterval,
+		});
+		this.streamScheduler = scheduler;
+
+		const partnerCFrameOf = (part: BasePart): CFrame | undefined => {
+			const raw = part.GetAttribute(settings.partnerAttribute);
+			return typeIs(raw, "CFrame") ? raw : undefined;
+		};
+
+		const request = (part: BasePart) => {
+			const partnerCFrame = partnerCFrameOf(part);
+			if (!partnerCFrame || this.streamScheduler !== scheduler) {
+				scheduler.finish(part, os.clock());
+				return;
+			}
+			this.streamRequests += 1;
+			const [ok, err] = pcall(() =>
+				localPlayer.RequestStreamAroundAsync(partnerCFrame.Position, settings.requestTimeout),
+			);
+			if (!ok) warn(`PortalGroup: RequestStreamAroundAsync failed for ${part.GetFullName()}'s partner: ${err}`);
+			// A destroyed group (or untracked part) already forgot the entry; finish is then a no-op.
+			scheduler.finish(part, os.clock());
+		};
+
+		let elapsed = PARTNER_STREAMING_TICK;
+		this.maid.GiveTask(
+			RunService.Heartbeat.Connect((dt) => {
+				elapsed += dt;
+				if (elapsed < PARTNER_STREAMING_TICK) return;
+				elapsed = 0;
+				if (this.streamScheduler !== scheduler) return;
+
+				const now = os.clock();
+				const root = localPlayer.Character?.FindFirstChild("HumanoidRootPart");
+				const rootPosition = root && root.IsA("BasePart") ? root.Position : undefined;
+				for (const [part] of this.trackedParts) {
+					const paired = this.pairing.getPair(part) !== undefined;
+					let need: StreamNeed = "idle";
+					if (partnerCFrameOf(part) !== undefined) {
+						if (this.pairing.isWaiting(part)) {
+							need = "waiting";
+						} else if (
+							paired &&
+							settings.keepAliveRadius > 0 &&
+							rootPosition &&
+							part.Position.sub(rootPosition).Magnitude <= settings.keepAliveRadius
+						) {
+							need = "keep";
+						}
+					}
+					scheduler.update(part, need, paired, now);
+				}
+				for (const part of scheduler.takeDue(now)) task.spawn(request, part);
+			}),
+		);
 	}
 
 	/** PairingRegistry `create` callback: build + register a Portal for two matched parts. */

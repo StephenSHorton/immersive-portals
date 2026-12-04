@@ -59,6 +59,58 @@ export interface PortalGroupConfig {
 	 * precedence over these defaults where they overlap (e.g. surfaceA/B).
 	 */
 	defaultPortalConfig?: PortalConfig;
+	/**
+	 * Help far partners stream in under `Workspace.StreamingEnabled`, using the
+	 * partner CFrame the server writes with `publishPortalPartners()`. On by
+	 * default when the place has StreamingEnabled (no effect otherwise, or
+	 * without the server helper). Pass `false` to turn it off.
+	 */
+	partnerStreaming?: PartnerStreamingConfig | false;
+}
+
+/** Client-side partner streaming options for `PortalGroup` (see `PortalGroupConfig.partnerStreaming`). */
+export interface PartnerStreamingConfig {
+	/** Attribute holding the partner CFrame. Must match the server helper. Defaults to "PortalPartnerCFrame". */
+	partnerAttribute?: string;
+	/** Timeout (seconds) passed to `RequestStreamAroundAsync`. Defaults to 10. */
+	requestTimeout?: number;
+	/** First retry delay (seconds) while a part still waits for its partner. Doubles per retry. Defaults to 2. */
+	retryMinDelay?: number;
+	/** Largest retry delay (seconds) while waiting. Defaults to 30. */
+	retryMaxDelay?: number;
+	/**
+	 * While the local character is within this many studs of a paired portal
+	 * part, re-request its partner's area every `keepAliveInterval` seconds so
+	 * the far half is refreshed instead of streaming out. 0 turns keep-alive
+	 * off. Defaults to 64.
+	 */
+	keepAliveRadius?: number;
+	/** Seconds between keep-alive requests. Defaults to 10. */
+	keepAliveInterval?: number;
+}
+
+/** Options for the server-side `publishPortalPartners` / `PortalPartnerPublisher`. */
+export interface PortalPartnerPublisherConfig {
+	/** CollectionService tag of portal parts. Defaults to "ImmersivePortal" (match your PortalGroup). */
+	tag?: string;
+	/** String attribute carrying the pair key. Defaults to "PortalPair". */
+	pairAttribute?: string;
+	/** CFrame attribute written on each part with its partner's CFrame. Defaults to "PortalPartnerCFrame". */
+	partnerAttribute?: string;
+	/** Seconds between checks for moved parts. Defaults to 0.5. */
+	updateInterval?: number;
+	/** Studs a partner must move before its attribute is re-written. Defaults to 0.05. */
+	positionTolerance?: number;
+	/** Radians a partner must turn before its attribute is re-written. Defaults to 0.01. */
+	angleTolerance?: number;
+	/**
+	 * If > 0: while a player's character is within this many studs of a portal
+	 * part, the server adds its partner as a replication focus for that player
+	 * (`Player:AddReplicationFocus`), which keeps the far end streamed in for as
+	 * long as they stay (released past 1.25x the radius). Costs streaming
+	 * bandwidth/memory per player near a portal. Defaults to 0 (off).
+	 */
+	focusRadius?: number;
 }
 
 /** Snapshot of lighting values that a PortalWindow consumes. */

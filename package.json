@@ -1,6 +1,6 @@
 {
 	"name": "@rbxts/immersive-portals",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"description": "TypeScript-native immersive portal rendering for roblox-ts. Perspective-correct ViewportFrame windows, paired portal teleportation, and skybox proxies.",
 	"main": "out/init.luau",
 	"types": "out/index.d.ts",

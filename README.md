@@ -159,9 +159,40 @@ Auto-discovery is order-independent and keeps watching each tagged part, so pair
 - A part that arrives before its partner waits; the portal is built when the partner streams in.
 - When either half streams out, its portal is torn down and the other half waits again; the portal re-forms when the missing half streams back in.
 - Parts tagged outside `Workspace`, or whose `PortalPair` attribute is set after the tag, are picked up when they move in / the attribute arrives. Changing `PortalPair` or `PortalFace` at runtime re-pairs.
-- `group.getStats().waitingParts` counts tagged parts still missing a partner on this client.
+- `group.getStats().waitingParts` counts tagged parts still missing a partner on this client; `partnerStreamRequests` counts stream requests made for far partners.
 
-The library cannot make a far-away partner stream in. If the two halves of a pair are farther apart than your streaming radius, the portal only exists while both are loaded, and the viewport only shows the parts of `World` the client has. To keep a pair always working, put each portal part (with the scenery visible through it) in a `Model` with `ModelStreamingMode = Persistent` (or `PersistentPerPlayer`), set on the server/in Studio. `Atomic` keeps a model whole but still lets it stream out. Streamed-in `World` content is added to the viewports as it arrives.
+#### Far partners: `publishPortalPartners` (server)
+
+A client only receives parts near its player, so if the two halves of a pair are farther apart than the streaming radius, the far half never arrives and the portal never forms. One call in a server script fixes that, with no Model wrapping:
+
+```ts
+// ServerScriptService (server script)
+import { publishPortalPartners } from "@rbxts/immersive-portals";
+
+publishPortalPartners(); // same defaults as PortalGroup: tag "ImmersivePortal", attribute "PortalPair"
+```
+
+The server pairs tagged parts with the same rules as the client and writes each part's partner CFrame into a `PortalPartnerCFrame` attribute on the part (kept current as parts move, are added, removed or re-keyed; cleared when unpaired). Attributes replicate with the part, so a client that has only one half knows where the other is. `PortalGroup` then calls `Players.LocalPlayer:RequestStreamAroundAsync(partnerPosition)` for it: once when the part starts waiting, then with backoff (2 s doubling to 30 s) while it still waits. While the local character is within 64 studs of a paired portal it re-requests the partner area every 10 s, so the far half is refreshed instead of streaming out under the player. Nothing to change on the client; it is on by default whenever `Workspace.StreamingEnabled` is on. Tune or turn it off with:
+
+```ts
+new PortalGroup({
+  partnerStreaming: { keepAliveRadius: 96, keepAliveInterval: 8, requestTimeout: 10 }, // or `false`
+});
+```
+
+Server options (`publishPortalPartners({ ... })`): `tag`, `pairAttribute`, `partnerAttribute`, `updateInterval` (0.5 s), `positionTolerance`, `angleTolerance`, and `focusRadius`. `publishPortalPartners` returns a function that stops it and clears the attributes (or use `new PortalPartnerPublisher(config)` / `.destroy()`).
+
+**What this guarantees, and what it doesn't.** `RequestStreamAroundAsync` streams an area in once; it does not pin it. Under the default `StreamOutBehavior` content beyond the radius is only removed under memory pressure, so a requested far half usually stays; with `Opportunistic` stream-out it can leave again, at which point the portal is torn down, the near half waits, and the request fires again (with backoff, so a partner that keeps leaving costs one request per 30 s at most, not one per frame). The keep-alive narrows that window but cannot close it. To truly pin the far half while a player stands near a portal, set `focusRadius` on the server:
+
+```ts
+publishPortalPartners({ focusRadius: 64 }); // studs from the near half
+```
+
+The server then adds the far half as a replication focus for that player (`Player:AddReplicationFocus`), so the area around it streams like the area around the character, until they move past 1.25x the radius. This costs streaming bandwidth and client memory per player near a portal. Without the server helper (or without `StreamingEnabled`), the client feature does nothing.
+
+Two further limits: the viewport only shows the parts of `World` the client has, so scenery around the far half appears as it streams in; and with more than two parts sharing one `PortalPair` key the server's pairing order can differ from a client's, so keep pair keys unique.
+
+**Alternative, no server code:** put each portal part (with the scenery visible through it) in a `Model` with `ModelStreamingMode = Persistent` (or `PersistentPerPlayer`), set on the server/in Studio. `Atomic` keeps a model whole but still lets it stream out. Streamed-in `World` content is added to the viewports as it arrives.
 
 ## Lighting
 
@@ -185,7 +216,9 @@ The Portal-game effect of one portal looking through itself into an infinite tun
 
 ## API surface
 
-**Classes:** `PortalWindow`, `Portal`, `PortalGroup`
+**Classes:** `PortalWindow`, `Portal`, `PortalGroup`, `PortalPartnerPublisher` (server)
+
+**Server:** `publishPortalPartners(config?)` returns a stop function
 
 **Pure functions:**
 - `createSkyboxModel(sky | config)` — `Sky` or `SkyboxConfig` → 6-part skybox `Model`
@@ -195,7 +228,7 @@ The Portal-game effect of one portal looking through itself into an infinite tun
 - `segmentCrossesRectBidirectional(from, to, planeCFrame, planeSize)` (used for teleport)
 - `snapshotLighting()`, `resolveLighting(config)`, `applyLightingToFrame(frame, snapshot)`
 
-**Types:** `WindowConfig`, `PortalConfig`, `PortalGroupConfig`, `SkyboxConfig`, `LightingMode`, `LightingSnapshot`
+**Types:** `WindowConfig`, `PortalConfig`, `PortalGroupConfig`, `PartnerStreamingConfig`, `PortalPartnerPublisherConfig`, `SkyboxConfig`, `LightingMode`, `LightingSnapshot`
 
 ## License
 
